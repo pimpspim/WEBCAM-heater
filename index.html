@@ -1,0 +1,246 @@
+<!DOCTYPE html><html lang="id"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kamera Heater</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--fg:#e8eaed;--mut:#8b93a1;--acc:#3b82f6;--ok:#22c55e;--warn:#ef4444;--amb:#f59e0b}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);padding:16px}
+.wrap{max-width:520px;margin:0 auto}
+h1{font-size:18px;margin:0 0 4px}
+.sub{color:var(--mut);font-size:12px;margin-bottom:16px}
+.card{background:var(--card);border-radius:14px;padding:14px;margin-top:12px}
+.lbl{font-size:12px;color:var(--mut);margin-bottom:8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{border:0;border-radius:10px;padding:12px 14px;font-size:14px;font-weight:600;cursor:pointer;background:var(--acc);color:#fff}
+button.g{background:#2a2f3a}button.a{background:var(--amb);color:#111}
+button:disabled{opacity:.4}
+.pill{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:rgba(139,147,161,.15);color:var(--mut)}
+.pill.ok{background:rgba(34,197,94,.15);color:var(--ok)}
+.pill.bad{background:rgba(239,68,68,.15);color:var(--warn)}
+.big{font-size:56px;font-weight:700;line-height:1}
+.unit{font-size:18px;color:var(--mut)}
+.vid{position:relative;border-radius:10px;overflow:hidden;background:#000;aspect-ratio:4/3;margin-top:12px}
+.vid.mirror{transform:scaleX(-1)}
+video{width:100%;height:100%;object-fit:fill;display:block}
+#box{position:absolute;border:2px solid var(--ok);border-radius:4px;display:none}
+select{background:#0c0e12;border:1px solid #2a2f3a;color:var(--fg);border-radius:10px;padding:10px;font-size:14px}
+.note{font-size:12px;color:var(--mut);line-height:1.5}
+#err{color:var(--warn);font-size:13px;min-height:18px;margin-top:8px}
+</style></head><body><div class="wrap">
+<h1>Kamera Heater</h1>
+<div class="sub">HP ini dipasang di alat. Kamera mendeteksi wajah operator, menghitung jaraknya dari ukuran wajah, lalu mengirimnya ke ESP32 lewat Bluetooth.</div>
+
+<div class="card">
+  <div class="lbl">1. Bluetooth</div>
+  <div class="row">
+    <button id="bBle">Sambungkan ke alat</button>
+    <span class="pill" id="sBle">belum terhubung</span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="lbl">2. Kamera dan deteksi wajah</div>
+  <div class="row">
+    <select id="cam"><option value="user">Kamera depan</option><option value="environment">Kamera belakang</option></select>
+    <button id="bCam">Nyalakan kamera</button>
+    <button class="g" id="bStop" disabled>Matikan</button>
+  </div>
+  <div class="note" style="margin-top:8px" id="model">Model deteksi wajah dimuat saat kamera dinyalakan (butuh internet sekali, setelah itu tersimpan).</div>
+  <div class="vid" id="vid"><video id="v" playsinline muted></video><div id="box"></div></div>
+</div>
+
+<div class="card">
+  <div class="lbl">Jarak operator</div>
+  <div><span class="big" id="dist">--</span><span class="unit"> m</span></div>
+  <div class="row" style="margin-top:10px"><span class="pill" id="face">wajah: -</span></div>
+  <div class="note" style="margin-top:10px" id="info">Layar HP harus tetap menyala dan halaman ini tetap terbuka. Zona (dekat / menjauh / sleep) ditentukan ESP32, atur batas meternya di dashboard.</div>
+  <div id="err"></div>
+</div>
+
+<div class="card">
+  <div class="lbl">3. Kalibrasi jarak</div>
+  <div class="note">Tanpa kalibrasi angkanya hanya perkiraan kasar. Ukur 1 meter dari HP, berdiri menghadap kamera, lalu tekan tombol dan diam 3 detik.</div>
+  <div class="row" style="margin-top:10px">
+    <button class="a" id="bKal" disabled>Kalibrasi 1 m</button>
+    <span class="pill" id="sKal">belum dikalibrasi</span>
+  </div>
+</div>
+</div>
+
+<script type="module">
+import { FaceDetector, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+// ===== harus sama dengan di kode ESP32 =====
+const SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const CHAR   ='6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+// ===== model & pengaturan =====
+const WASM ='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+const MODEL='https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+const DETEKSI_MS=100;     // deteksi wajah tiap 100 ms
+const KIRIM_MS=500;       // kirim ke ESP tiap 500 ms (rata-rata jarak dalam periode itu)
+const REF_DEFAULT=0.118;  // lebar wajah ternormalisasi di 1 m (perkiraan, diganti hasil kalibrasi)
+const KAL_DETIK=3;
+
+const $=id=>document.getElementById(id);
+const v=$('v');
+let ch=null, dev=null, stream=null, detector=null, tDet=null, tKirim=null;
+let buf=[], sending=false, wake=null, userDisconnect=false;
+let kalSamples=null, lastW=null;
+
+function err(t){ $('err').textContent=t||''; }
+function pill(t,cls){ $('sBle').textContent=t; $('sBle').className='pill '+(cls||''); }
+function refKey(){ return 'refW_'+$('cam').value; }
+function getRef(){ try{ const x=parseFloat(localStorage.getItem(refKey())); if(x>0) return x; }catch(e){} return REF_DEFAULT; }
+function cekKal(){
+  let ada=false; try{ ada=!!localStorage.getItem(refKey()); }catch(e){}
+  $('sKal').textContent=ada?'sudah dikalibrasi':'belum dikalibrasi';
+  $('sKal').className='pill '+(ada?'ok':'');
+}
+
+if(!isSecureContext){
+  err('Halaman ini tidak aman (bukan HTTPS), jadi kamera dan Bluetooth diblokir browser. Buka dari alamat HTTPS (misal GitHub Pages).');
+}
+if(!navigator.bluetooth){
+  err('Browser ini tidak mendukung Web Bluetooth. Pakai Chrome atau Edge di Android (iPhone tidak bisa).');
+}
+
+// ---------- Bluetooth ----------
+async function sambungBLE(){
+  err(''); userDisconnect=false;
+  try{
+    if(!dev){
+      dev=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE]}]});
+      dev.addEventListener('gattserverdisconnected',()=>{
+        ch=null; pill('terputus','bad');
+        if(!userDisconnect) setTimeout(sambungUlang,2000);
+      });
+    }
+    pill('menghubungkan...');
+    const s=await dev.gatt.connect();
+    const svc=await s.getPrimaryService(SERVICE);
+    ch=await svc.getCharacteristic(CHAR);
+    pill('terhubung: '+(dev.name||'alat'),'ok');
+  }catch(e){ pill('gagal','bad'); err('Bluetooth: '+e.message); }
+}
+async function sambungUlang(){
+  if(!dev||ch||userDisconnect) return;
+  try{
+    const s=await dev.gatt.connect();
+    const svc=await s.getPrimaryService(SERVICE);
+    ch=await svc.getCharacteristic(CHAR);
+    pill('terhubung: '+(dev.name||'alat'),'ok');
+  }catch(e){ pill('mencoba lagi...','bad'); setTimeout(sambungUlang,3000); }
+}
+
+// ---------- Model wajah ----------
+async function muatModel(){
+  if(detector) return;
+  $('model').textContent='Memuat model deteksi wajah...';
+  const fs=await FilesetResolver.forVisionTasks(WASM);
+  const opt=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',minDetectionConfidence:0.5});
+  try{ detector=await FaceDetector.createFromOptions(fs,opt('GPU')); }
+  catch(e){ detector=await FaceDetector.createFromOptions(fs,opt('CPU')); }
+  const offline=(navigator.serviceWorker&&navigator.serviceWorker.controller)?' Halaman ini sudah tersimpan, bisa dibuka lagi tanpa internet.':'';
+  $('model').textContent='Model siap. Jangkauan deteksi wajah sekitar 2-3 m, lebih jauh dari itu wajah tidak terbaca.'+offline;
+}
+
+// ---------- Kamera ----------
+async function mulaiKamera(){
+  err('');
+  try{
+    await muatModel();
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:$('cam').value,width:{ideal:640},height:{ideal:480}},audio:false});
+    v.srcObject=stream; await v.play();
+    $('vid').style.aspectRatio=v.videoWidth+'/'+v.videoHeight;
+    $('vid').classList.toggle('mirror',$('cam').value==='user');
+    buf=[]; lastW=null;
+    tDet=setInterval(deteksi,DETEKSI_MS);
+    tKirim=setInterval(kirim,KIRIM_MS);
+    $('bCam').disabled=true; $('bStop').disabled=false; $('bKal').disabled=false;
+    cekKal();
+    try{ wake=await navigator.wakeLock.request('screen'); }catch(e){}
+  }catch(e){ err('Kamera / model: '+e.message); $('model').textContent='Gagal memuat. Cek koneksi internet HP.'; }
+}
+function stopKamera(){
+  clearInterval(tDet); clearInterval(tKirim);
+  if(stream) stream.getTracks().forEach(t=>t.stop());
+  stream=null; v.srcObject=null;
+  if(wake){ wake.release().catch(()=>{}); wake=null; }
+  $('bCam').disabled=false; $('bStop').disabled=true; $('bKal').disabled=true;
+  $('dist').textContent='--'; $('box').style.display='none'; setFace(false);
+}
+
+function setFace(ada){ $('face').textContent='wajah: '+(ada?'terdeteksi':'tidak ada'); $('face').className='pill '+(ada?'ok':'bad'); }
+
+function deteksi(){
+  if(!stream||!detector||v.readyState<2||!v.videoWidth) return;
+  let res;
+  try{ res=detector.detectForVideo(v,performance.now()); }catch(e){ return; }
+  const list=(res&&res.detections)||[];
+  let best=null;
+  for(const d of list){ const b=d.boundingBox; if(b&&(!best||b.width>best.width)) best=b; }   // wajah terbesar = operator terdekat
+  const box=$('box');
+  if(!best){ box.style.display='none'; setFace(false); lastW=null; $('dist').textContent='--'; return; }
+
+  const wn=best.width/v.videoWidth;          // lebar wajah relatif terhadap lebar frame
+  lastW=wn;
+  const jarak=getRef()/wn;                   // meter (referensi 1 m)
+  buf.push(jarak);
+  if(kalSamples) kalSamples.push(wn);
+  $('dist').textContent=jarak.toFixed(1);
+  setFace(true);
+  box.style.display='block';
+  box.style.left=(best.originX/v.videoWidth*100)+'%';
+  box.style.top=(best.originY/v.videoHeight*100)+'%';
+  box.style.width=(best.width/v.videoWidth*100)+'%';
+  box.style.height=(best.height/v.videoHeight*100)+'%';
+}
+
+async function kirim(){
+  let nilai=-1;                              // -1 = tidak ada wajah
+  if(buf.length){ nilai=buf.reduce((a,b)=>a+b,0)/buf.length; }
+  buf=[];
+  if(!ch||sending) return;
+  sending=true;
+  try{
+    const data=new TextEncoder().encode(nilai.toFixed(2));
+    if(ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(data);
+    else await ch.writeValue(data);
+  }catch(e){ /* putus: ditangani event disconnect */ }
+  sending=false;
+}
+
+// ---------- Kalibrasi ----------
+function kalibrasi(){
+  if(!stream) return;
+  kalSamples=[]; $('bKal').disabled=true; $('sKal').className='pill'; 
+  let sisa=KAL_DETIK; $('sKal').textContent='diam... '+sisa;
+  const t=setInterval(()=>{
+    sisa--; $('sKal').textContent='diam... '+sisa;
+    if(sisa<=0){
+      clearInterval(t);
+      const s=kalSamples; kalSamples=null; $('bKal').disabled=false;
+      if(s.length<5){ $('sKal').textContent='wajah tidak terbaca, ulangi'; $('sKal').className='pill bad'; return; }
+      s.sort((a,b)=>a-b);
+      const med=s[Math.floor(s.length/2)];
+      try{ localStorage.setItem(refKey(),String(med)); }catch(e){}
+      cekKal();
+    }
+  },1000);
+}
+
+if('serviceWorker' in navigator){ navigator.serviceWorker.register('./sw.js').catch(()=>{}); }   // cache untuk mode offline
+
+$('bBle').addEventListener('click',sambungBLE);
+$('bCam').addEventListener('click',mulaiKamera);
+$('bStop').addEventListener('click',stopKamera);
+$('bKal').addEventListener('click',kalibrasi);
+$('cam').addEventListener('change',cekKal);
+cekKal();
+
+document.addEventListener('visibilitychange',async()=>{
+  if(document.visibilityState==='visible' && stream && !wake){
+    try{ wake=await navigator.wakeLock.request('screen'); }catch(e){}
+  }
+});
+</script></body></html>
